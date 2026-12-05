@@ -214,7 +214,7 @@ def graded_time_grid(N, T, p):
 
 def vecer_fixed_asian_call_tavella_randall(S0, K, T, r, sigma, M, N,
                                            z_min=-1.0, z_max=1.0, z_c=0.0, alpha=None,
-                                           p=1.0, rannacher=2, node_at_z_star=True,
+                                           p=1.0, node_at_z_star=True,
                                            theta=0.5, return_grid=False):
     """Fixed-strike Asian call by the Vecer reduction on a non-uniform grid.
 
@@ -231,9 +231,6 @@ def vecer_fixed_asian_call_tavella_randall(S0, K, T, r, sigma, M, N,
                widens with the volatility.
         node_at_z_star  shift the grid so that z* is a grid point (no interpolation error)
     Grid in t:  time to maturity tau_i = T (i/N)^p (p = 1 uniform, p > 1 finer near T).
-    rannacher:  the first `rannacher` steps after maturity are each replaced by two
-        fully implicit half-steps, which damps the oscillations Crank-Nicolson produces
-        from the kink of the payoff (0 switches this off). Only used when theta < 1.
 
     Boundary conditions (Dirichlet):
         z = z_min:  u = 0 (approximation)
@@ -265,16 +262,8 @@ def vecer_fixed_asian_call_tavella_randall(S0, K, T, r, sigma, M, N,
     W2 = (2.0 / (hL * (hL + hR)), -2.0 / (hL * hR), 2.0 / (hR * (hL + hR)))
     zi = z[1:n]
 
-    # Time grid, marched backwards from T; Rannacher: split the first steps in two
     t = graded_time_grid(N, T, p)
-    steps = []                          # (t_new, t_old, theta) with t_new < t_old
-    for k in range(N, 0, -1):
-        t_old, t_new = t[k], t[k - 1]
-        if theta < 1.0 and (N - k) < rannacher:
-            t_mid = 0.5 * (t_old + t_new)
-            steps += [(t_mid, t_old, 1.0), (t_new, t_mid, 1.0)]
-        else:
-            steps.append((t_new, t_old, theta))
+    steps = [(t[k - 1], t[k], theta) for k in range(N, 0, -1)]
 
     u = np.maximum(z, 0.0)              # terminal condition
     u[-1] = _exact_upper(T, z[-1], T, r)
