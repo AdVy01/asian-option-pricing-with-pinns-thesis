@@ -4,6 +4,7 @@ This is a supplemental code for a thesis Numerical Pricing of Arithmetic Asian O
 ## This repo contains:
 - PINNs applied on the 3D Asian option pricing PDE
 - PINNS applied on the 2D reduced pricing PDE (reduced using the Večeř dimension reduction)
+  - also with an adaptive grid variant
 - Monte Carlo simulation
 - Večeř dimension reduction (standard + 2 different versions of adaptive grid)
 
