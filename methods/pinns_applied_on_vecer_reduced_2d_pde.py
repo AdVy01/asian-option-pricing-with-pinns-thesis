@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from methods.vecer_dimension_reduction import vecer_fixed_asian_call_adaptive
+from methods.vecer_dimension_reduction import vecer_fixed_asian_call_tavella_randall
 
 
 @dataclass
@@ -35,6 +35,12 @@ class Config:
     n_bc: int = 100           # points per Terminal Condition / Boundary Condition face per iteration
     w_pde: float = 1.0        # weight w on the PDE loss
 
+    # sampling of the collocation and terminal points
+    sampling: str = "uniform"     # "uniform" or "tavella_randall" (z clustered around 0)
+    frac_clustered: float = 0.7   # share of points with Tavella-Randall z; the rest stay uniform
+    alpha_min: float = 0.005      # lower bound for alpha = sigma sqrt(T) / 3 (sigma near 0)
+    cluster_center: str = "zero"  # "zero": around z = 0; "drift": around z = -r (T-t)^2 / (2T)
+
     # misc
     seed: int = 0
     dtype: str = "float32"
@@ -44,6 +50,12 @@ class Config:
     def __post_init__(self):
         if self.z_max < 1.0:
             raise ValueError("z_max must be >= 1, otherwise the right boundary value is not exact")
+        if self.sampling not in ("uniform", "tavella_randall"):
+            raise ValueError("sampling must be 'uniform' or 'tavella_randall'")
+        if not 0.0 <= self.frac_clustered <= 1.0:
+            raise ValueError("frac_clustered must lie in [0, 1]")
+        if self.cluster_center not in ("zero", "drift"):
+            raise ValueError("cluster_center must be 'zero' or 'drift'")
 
 
 def _bounds(cfg: Config, device=None, dtype=None):
@@ -99,14 +111,56 @@ def sample_box(n: int, cfg: Config, device, dtype) -> torch.Tensor:
     return lower + torch.rand(n, 4, device=device, dtype=dtype) * (upper - lower)
 
 
+def tavella_randall_z(xi: torch.Tensor, alpha: torch.Tensor, cfg: Config, z_c: float | torch.Tensor = 0.0):
+    """Tavella-Randall map z = z_c + alpha sinh(y_min + xi (y_max - y_min)).
+
+    The map applied to random xi in [0, 1] instead of a uniform grid,
+    so the points cluster around z_c. alpha may differ from point to point.
+    """
+    y_min = torch.asinh((cfg.z_min - z_c) / alpha)
+    y_max = torch.asinh((cfg.z_max - z_c) / alpha)
+    return z_c + alpha * torch.sinh(y_min + xi * (y_max - y_min))
+
+
+def cluster_z(x: torch.Tensor, cfg: Config) -> torch.Tensor:
+    """Give the first frac_clustered of the rows of x a Tavella-Randall z (in place).
+
+    Each row uses its own clustering strength alpha = sigma sqrt(T) / 3,
+    so points with small sigma cluster more tightly.
+    With cfg.cluster_center == "drift", each row is also centred where the kink region
+    lies at its time t: z_c = -r (T - t)^2 / (2T), the mean drift of Z from t to T.
+    The t and r columns of x must already hold their final values.
+    """
+    m = round(cfg.frac_clustered * x.shape[0])
+    t, r, sigma = x[:m, 0], x[:m, 2], x[:m, 3]
+    alpha = torch.clamp(sigma * cfg.T**0.5 / 3.0, min=cfg.alpha_min)
+    if cfg.cluster_center == "drift":
+        z_c = -r * (cfg.T - t) ** 2 / (2.0 * cfg.T)
+    else:
+        z_c = torch.zeros_like(alpha)
+    xi = torch.rand(m, device=x.device, dtype=x.dtype)
+    x[:m, 1] = tavella_randall_z(xi, alpha, cfg, z_c)
+    return x
+
+
+def sample_pde(n: int, cfg: Config, device, dtype) -> torch.Tensor:
+    """Collocation points: uniform, or with z clustered around 0 (cfg.sampling)."""
+    x = sample_box(n, cfg, device, dtype)
+    if cfg.sampling == "tavella_randall":
+        cluster_z(x, cfg)
+    return x
+
+
 def sample_data(cfg: Config, device, dtype):
     """Terminal condition and the two boundary conditions, n_bc points each."""
     xs, ys = [], []
     n = cfg.n_bc
 
     # terminal condition t = T:  u = z^+
-    x = sample_box(n, cfg, device, dtype)
+    x = sample_box(n, cfg, device, dtype)        # clustered z if cfg.sampling says so
     x[:, 0] = cfg.T
+    if cfg.sampling == "tavella_randall":
+        cluster_z(x, cfg)
     xs.append(x)
     ys.append(torch.relu(x[:, 1:2]))
 
@@ -161,7 +215,7 @@ def train(cfg: Config, out_dir: str | Path) -> PINN:
         writer.writerow(["epoch", "loss", "loss_pde", "loss_data", "lr", "seconds"])
 
         for epoch in range(1, cfg.epochs + 1):
-            x_pde = sample_box(cfg.n_pde, cfg, device, dtype)
+            x_pde = sample_pde(cfg.n_pde, cfg, device, dtype)
             x_d, y_d = sample_data(cfg, device, dtype)
 
             loss_pde = pde_residual(model, x_pde).pow(2).mean()
@@ -268,7 +322,7 @@ def greeks(model, cfg, S, K, r, sigma, t=0.0, I=0.0):
     return {name: value.detach().cpu().numpy() for name, value in out.items()}
 
 
-def fd_reference(S, K, T, r, sigma, M=800, N=200):
+def fd_reference(S, K, T, r, sigma, M=800, N=400):
     """Price from the finite-difference Vecer solver, for comparison (t = 0 only)."""
-    return np.array([vecer_fixed_asian_call_adaptive(float(s), K, T, r, sigma, M, N)
+    return np.array([vecer_fixed_asian_call_tavella_randall(float(s), K, T, r, sigma, M, N)
                      for s in np.atleast_1d(S)])
